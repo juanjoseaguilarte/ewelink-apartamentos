@@ -143,6 +143,23 @@ function seedRoles() {
 
 seedAdmin();
 seedRoles();
+
+// Si FORCE_ADMIN_PASSWORD está definida, actualiza la contraseña del admin y la elimina del proceso
+if (process.env.FORCE_ADMIN_PASSWORD) {
+  try {
+    const hash = bcrypt.hashSync(process.env.FORCE_ADMIN_PASSWORD, 10);
+    const username = process.env.ADMIN_USERNAME || "admin";
+    const updated = db.prepare("UPDATE system_users SET password_hash=?, must_change_password=0 WHERE role='admin'").run(hash);
+    if (updated.changes === 0) {
+      db.prepare("INSERT INTO system_users (id, username, password_hash, nombre, role, permisos) VALUES (?, ?, ?, ?, 'admin', ?)")
+        .run(uuidv4(), username, hash, "Administrador", JSON.stringify(allPermissions(true)));
+    }
+    console.log("Contraseña de admin actualizada desde FORCE_ADMIN_PASSWORD. Elimina esta variable de Railway.");
+  } catch (e) {
+    console.error("Error al forzar contraseña admin:", e.message);
+  }
+}
+
 console.log("Conectado a la base de datos SQLite.");
 
 const connection = new ewelink({
@@ -179,23 +196,6 @@ function requirePermission(perm) {
     next();
   };
 }
-
-// --- Reset admin temporal (eliminar tras usar) ---
-app.post("/api/reset-admin-temp", (req, res) => {
-  const { secret, username, password } = req.body || {};
-  if (secret !== process.env.RESET_SECRET) return res.status(403).json({ error: "No autorizado" });
-  if (!username || !password) return res.status(400).json({ error: "Faltan username o password" });
-  try {
-    db.prepare("DELETE FROM system_users WHERE role = 'admin'").run();
-    const hash = bcrypt.hashSync(password, 10);
-    db.prepare(
-      "INSERT INTO system_users (id, username, password_hash, nombre, role, permisos) VALUES (?, ?, ?, ?, 'admin', ?)"
-    ).run(uuidv4(), username, hash, "Administrador", JSON.stringify(allPermissions(true)));
-    res.json({ message: `Admin recreado: ${username}` });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
 
 // --- Login ---
 
