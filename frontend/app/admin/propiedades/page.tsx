@@ -20,9 +20,21 @@ type EWDevice = {
   switch: string;
 };
 
+type WLGateway = {
+  GatewayNumber: string;
+  GatewayName: string;
+  GatewayType: number;
+};
+
+type WLDevice = {
+  deviceNumber: string;
+  deviceModel: string;
+  deviceName: string;
+};
+
 export default function PropiedadesPage() {
   const router = useRouter();
-  const [tab, setTab] = useState<"propiedades" | "dispositivos">("propiedades");
+  const [tab, setTab] = useState<"propiedades" | "dispositivos" | "welock">("propiedades");
   const [props, setProps] = useState<Propiedad[]>([]);
   const [devices, setDevices] = useState<EWDevice[]>([]);
   const [devLoading, setDevLoading] = useState(false);
@@ -34,6 +46,17 @@ export default function PropiedadesPage() {
   const [newProp, setNewProp] = useState({ nombre: "", direccion: "", device_id: "" });
   const [assigning, setAssigning] = useState<string | null>(null); // deviceid being saved
   const [deviceAssign, setDeviceAssign] = useState<Record<string, string>>({}); // deviceid → property_id
+
+  // WeLock state
+  const [wlGateways, setWlGateways] = useState<WLGateway[]>([]);
+  const [wlDevices, setWlDevices] = useState<WLDevice[]>([]);
+  const [wlLoading, setWlLoading] = useState(false);
+  const [wlError, setWlError] = useState("");
+  const [wlAssigning, setWlAssigning] = useState<string | null>(null);
+  const [wlDeviceAssign, setWlDeviceAssign] = useState<Record<string, { propId: string; gatewayNumber: string; gatewayType: number }>>({});
+  const [addGwForm, setAddGwForm] = useState({ open: false, GatewayType: "3", GatewayNumber: "", GatewayPassword: "" });
+  const [addDevForm, setAddDevForm] = useState({ open: false, deviceNumber: "", deviceName: "" });
+
   const [msg, setMsg] = useState("");
   const [msgOk, setMsgOk] = useState(false);
 
@@ -163,6 +186,72 @@ export default function PropiedadesPage() {
 
   const propName = (id: string) => props.find((p) => p.id === id)?.nombre ?? "";
 
+  async function loadWeLock() {
+    setWlLoading(true);
+    setWlError("");
+    try {
+      const [gRes, dRes] = await Promise.all([
+        authFetch("/api/welock/gateways"),
+        authFetch("/api/welock/devices"),
+      ]);
+      if (gRes.ok) setWlGateways(await gRes.json());
+      if (dRes.ok) {
+        const devList: WLDevice[] = await dRes.json();
+        setWlDevices(devList);
+        // Pre-fill from props welock_device_number
+        const map: Record<string, { propId: string; gatewayNumber: string; gatewayType: number }> = {};
+        for (const d of devList) {
+          const linked = (props as (typeof props[0] & { welock_device_number?: string; welock_gateway_number?: string; welock_gateway_type?: number })[])
+            .find((p) => p.welock_device_number === d.deviceNumber);
+          if (linked) map[d.deviceNumber] = { propId: linked.id, gatewayNumber: linked.welock_gateway_number || "", gatewayType: linked.welock_gateway_type || 0 };
+        }
+        setWlDeviceAssign(map);
+      }
+      if (!gRes.ok) {
+        const e = await gRes.json(); setWlError(e.error ?? "Error al obtener gateways");
+      }
+    } catch { setWlError("Error de conexión con WeLock"); }
+    setWlLoading(false);
+  }
+
+  async function saveWlAssignment(deviceNumber: string, deviceName: string) {
+    const assign = wlDeviceAssign[deviceNumber] ?? { propId: "", gatewayNumber: "", gatewayType: 3 };
+    setWlAssigning(deviceNumber);
+    const res = await authFetch("/api/welock/assign", {
+      method: "POST",
+      body: JSON.stringify({
+        property_id: assign.propId,
+        welock_device_number: assign.propId ? deviceNumber : "",
+        welock_device_name: assign.propId ? deviceName : "",
+        welock_gateway_number: assign.propId ? assign.gatewayNumber : "",
+        welock_gateway_type: assign.propId ? assign.gatewayType : 0,
+      }),
+    });
+    if (res.ok) flash("Asignación WeLock guardada", true);
+    else flash((await res.json()).error ?? "Error", false);
+    setWlAssigning(null);
+  }
+
+  async function addGateway(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await authFetch("/api/welock/gateways", {
+      method: "POST",
+      body: JSON.stringify({ GatewayType: Number(addGwForm.GatewayType), GatewayNumber: addGwForm.GatewayNumber, GatewayPassword: addGwForm.GatewayPassword }),
+    });
+    if (res.ok) { flash("Gateway añadido", true); setAddGwForm({ open: false, GatewayType: "3", GatewayNumber: "", GatewayPassword: "" }); loadWeLock(); }
+    else flash((await res.json()).error ?? "Error", false);
+  }
+
+  async function addWlDevice(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await authFetch("/api/welock/devices", {
+      method: "POST",
+      body: JSON.stringify({ deviceNumber: addDevForm.deviceNumber, deviceName: addDevForm.deviceName }),
+    });
+    if (res.ok) { flash("Dispositivo añadido", true); setAddDevForm({ open: false, deviceNumber: "", deviceName: "" }); loadWeLock(); }
+    else flash((await res.json()).error ?? "Error", false);
+  }
+
   if (loading) return <p className="text-gray-500 text-center mt-8">Cargando...</p>;
 
   return (
@@ -175,6 +264,11 @@ export default function PropiedadesPage() {
           label="Dispositivos eWeLink"
           active={tab === "dispositivos"}
           onClick={() => { setTab("dispositivos"); if (devices.length === 0 && !devLoading) loadDevices(); }}
+        />
+        <TabBtn
+          label="WeLock"
+          active={tab === "welock"}
+          onClick={() => { setTab("welock"); if (wlGateways.length === 0 && wlDevices.length === 0 && !wlLoading) loadWeLock(); }}
         />
       </div>
 
@@ -379,6 +473,137 @@ export default function PropiedadesPage() {
                 );
               })}
             </div>
+          )}
+        </div>
+      )}
+
+      {/* ── WELOCK TAB ── */}
+      {tab === "welock" && (
+        <div className="space-y-6">
+          {wlLoading && <p className="text-gray-500 text-center py-8">Cargando WeLock...</p>}
+          {wlError && <p className="bg-red-50 text-red-700 px-4 py-2 rounded-lg text-sm">{wlError}</p>}
+
+          {!wlLoading && (
+            <>
+              {/* Gateways */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-semibold text-gray-700">Gateways</h2>
+                  <div className="flex gap-2">
+                    <button onClick={loadWeLock} className="text-xs px-3 py-1.5 border border-gray-300 rounded-lg hover:bg-gray-50 transition-colors">↻ Actualizar</button>
+                    <button onClick={() => setAddGwForm({ open: true, GatewayType: "3", GatewayNumber: "", GatewayPassword: "" })} className="text-xs px-3 py-1.5 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors">+ Añadir gateway</button>
+                  </div>
+                </div>
+
+                {addGwForm.open && (
+                  <form onSubmit={addGateway} className="bg-gray-50 border border-gray-200 rounded-xl p-4 space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-gray-500 mb-1">Tipo de gateway</label>
+                        <select value={addGwForm.GatewayType} onChange={e => setAddGwForm(f => ({ ...f, GatewayType: e.target.value }))} className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                          <option value="1">Tipo 1 (WiFi)</option>
+                          <option value="2">Tipo 2</option>
+                          <option value="3">Tipo 3</option>
+                          <option value="4">Tipo 4 (Bluetooth)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-gray-500 mb-1">Número de gateway</label>
+                        <input value={addGwForm.GatewayNumber} onChange={e => setAddGwForm(f => ({ ...f, GatewayNumber: e.target.value }))} placeholder="GW0001" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" required />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-gray-500 mb-1">Contraseña (solo si tipo 4 y primera vez)</label>
+                      <input value={addGwForm.GatewayPassword} onChange={e => setAddGwForm(f => ({ ...f, GatewayPassword: e.target.value }))} placeholder="Opcional" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                    </div>
+                    <div className="flex gap-2">
+                      <button type="submit" className="px-4 py-2 bg-blue-600 text-white text-sm rounded-lg hover:bg-blue-700 transition-colors">Añadir</button>
+                      <button type="button" onClick={() => setAddGwForm(f => ({ ...f, open: false }))} className="px-4 py-2 border border-gray-300 text-sm rounded-lg hover:bg-gray-50 transition-colors">Cancelar</button>
+                    </div>
+                  </form>
+                )}
+
+                {wlGateways.length === 0 && !wlLoading ? (
+                  <p className="text-gray-400 text-sm text-center py-4">No hay gateways. Añade el primero.</p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {wlGateways.map((gw) => (
+                      <div key={gw.GatewayNumber} className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
+                        <p className="font-semibold text-gray-800">{gw.GatewayName || gw.GatewayNumber}</p>
+                        <p className="text-xs text-gray-400 font-mono mt-0.5">{gw.GatewayNumber}</p>
+                        <span className="text-xs bg-blue-50 text-blue-700 px-2 py-0.5 rounded-full mt-1 inline-block">Tipo {gw.GatewayType}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Devices */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h2 className="font-semibold text-gray-700">Cerraduras (Devices)</h2>
+                  <button onClick={() => setAddDevForm({ open: true, deviceNumber: "", deviceName: "" })} className="text-xs px-3 py-1.5 bg-green-600 text-white rounded-lg hover:bg-green-700 transition-colors">+ Añadir cerradura</button>
+                </div>
+
+                {addDevForm.open && (
+                  <form onSubmit={addWlDevice} className="bg-gray-50 border border-gray-200 rounded-xl p-4 space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-gray-500 mb-1">Device ID (deviceNumber)</label>
+                        <input value={addDevForm.deviceNumber} onChange={e => setAddDevForm(f => ({ ...f, deviceNumber: e.target.value }))} placeholder="19410000" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" required />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-gray-500 mb-1">Nombre (alias)</label>
+                        <input value={addDevForm.deviceName} onChange={e => setAddDevForm(f => ({ ...f, deviceName: e.target.value }))} placeholder="Cerradura Banqueta" className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button type="submit" className="px-4 py-2 bg-blue-600 text-white text-sm rounded-lg hover:bg-blue-700 transition-colors">Añadir</button>
+                      <button type="button" onClick={() => setAddDevForm(f => ({ ...f, open: false }))} className="px-4 py-2 border border-gray-300 text-sm rounded-lg hover:bg-gray-50 transition-colors">Cancelar</button>
+                    </div>
+                  </form>
+                )}
+
+                {wlDevices.length === 0 && !wlLoading ? (
+                  <p className="text-gray-400 text-sm text-center py-4">No hay cerraduras. Añade la primera.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {wlDevices.map((d) => {
+                      const assign = wlDeviceAssign[d.deviceNumber] ?? { propId: "", gatewayNumber: "", gatewayType: 3 };
+                      return (
+                        <div key={d.deviceNumber} className="bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
+                          <div>
+                            <p className="font-semibold text-gray-800">{d.deviceName || d.deviceNumber}</p>
+                            <p className="text-xs text-gray-400 font-mono mt-0.5">{d.deviceNumber} · {d.deviceModel}</p>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-3">
+                            <div>
+                              <label className="block text-xs text-gray-500 mb-1">Propiedad</label>
+                              <select value={assign.propId} onChange={e => setWlDeviceAssign(da => ({ ...da, [d.deviceNumber]: { ...assign, propId: e.target.value } }))} className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                                <option value="">— Sin asignar —</option>
+                                {props.map(p => <option key={p.id} value={p.id}>{p.nombre}</option>)}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-xs text-gray-500 mb-1">Gateway</label>
+                              <select value={assign.gatewayNumber} onChange={e => setWlDeviceAssign(da => ({ ...da, [d.deviceNumber]: { ...assign, gatewayNumber: e.target.value } }))} className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
+                                <option value="">— Ninguno —</option>
+                                {wlGateways.map(gw => <option key={gw.GatewayNumber} value={gw.GatewayNumber}>{gw.GatewayName || gw.GatewayNumber}</option>)}
+                              </select>
+                            </div>
+                            <div className="flex items-end">
+                              <button onClick={() => saveWlAssignment(d.deviceNumber, d.deviceName || d.deviceNumber)} disabled={wlAssigning === d.deviceNumber} className="w-full px-4 py-1.5 bg-blue-600 text-white text-sm rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors">
+                                {wlAssigning === d.deviceNumber ? "..." : "Asignar"}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </div>
       )}

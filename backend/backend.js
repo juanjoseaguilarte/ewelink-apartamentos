@@ -123,6 +123,10 @@ function allPermissions(value) {
 try { db.exec("ALTER TABLE system_users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0"); } catch { /* exists */ }
 try { db.exec("ALTER TABLE usuarios ADD COLUMN property_id TEXT DEFAULT NULL"); } catch { /* exists */ }
 try { db.exec("ALTER TABLE usuarios ADD COLUMN device_id TEXT DEFAULT NULL"); } catch { /* exists */ }
+try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_device_number TEXT DEFAULT ''"); } catch { /* exists */ }
+try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_device_name TEXT DEFAULT ''"); } catch { /* exists */ }
+try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_gateway_number TEXT DEFAULT ''"); } catch { /* exists */ }
+try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_gateway_type INTEGER DEFAULT 0"); } catch { /* exists */ }
 
 function seedRoles() {
   const count = db.prepare("SELECT COUNT(*) as c FROM roles").get().c;
@@ -630,6 +634,161 @@ app.delete("/api/system/roles/:id", authMiddleware, adminOnly, (req, res) => {
     res.json({ message: "Rol eliminado" });
   } catch {
     res.status(500).json({ error: "Error al eliminar el rol" });
+  }
+});
+
+// --- WeLock API ---
+
+const WELOCK_BASE = "https://api.we-lock.com/API";
+const WELOCK_APP_ID = process.env.WELOCK_APP_ID;
+const WELOCK_SECRET = process.env.WELOCK_SECRET;
+
+let welockToken = null;
+let welockTokenExpires = 0;
+let welockRefreshToken = null;
+
+async function welockAuth() {
+  if (!WELOCK_APP_ID || !WELOCK_SECRET) throw new Error("Credenciales WeLock no configuradas (WELOCK_APP_ID, WELOCK_SECRET)");
+
+  if (welockToken && Date.now() < welockTokenExpires - 60000) return welockToken;
+
+  if (welockRefreshToken) {
+    try {
+      const r = await fetch(`${WELOCK_BASE}/Auth/RefreshToken`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ appID: WELOCK_APP_ID, refreshToken: encodeURIComponent(welockRefreshToken) }),
+      });
+      const data = await r.json();
+      if (data.code === 0) {
+        welockToken = data.data.accessToken;
+        welockTokenExpires = Date.now() + data.data.expiresIn * 1000;
+        welockRefreshToken = data.data.refreshToken;
+        return welockToken;
+      }
+    } catch {}
+  }
+
+  const r = await fetch(`${WELOCK_BASE}/Auth/Token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ appID: WELOCK_APP_ID, secret: WELOCK_SECRET }),
+  });
+  const data = await r.json();
+  if (data.code !== 0) throw new Error(`WeLock auth error: ${JSON.stringify(data)}`);
+  welockToken = data.data.accessToken;
+  welockTokenExpires = Date.now() + data.data.expiresIn * 1000;
+  welockRefreshToken = data.data.refreshToken;
+  return welockToken;
+}
+
+async function welockPost(path, body) {
+  const token = await welockAuth();
+  const r = await fetch(`${WELOCK_BASE}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ appID: WELOCK_APP_ID, ...body }),
+  });
+  return r.json();
+}
+
+// List gateways
+app.get("/api/welock/gateways", authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const data = await welockPost("/Gateway/list", {});
+    if (data.code !== 0) return res.status(500).json({ error: data.msg || `Código ${data.code}` });
+    res.json(data.data || []);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Add gateway
+app.post("/api/welock/gateways", authMiddleware, adminOnly, async (req, res) => {
+  const { GatewayType, GatewayNumber, GatewayPassword } = req.body || {};
+  if (!GatewayType || !GatewayNumber) return res.status(400).json({ error: "GatewayType y GatewayNumber requeridos" });
+  try {
+    const data = await welockPost("/Gateway/Add", { GatewayType, GatewayNumber, ...(GatewayPassword ? { GatewayPassword } : {}) });
+    if (data.code !== 0) return res.status(500).json({ error: data.msg || `Código ${data.code}` });
+    res.status(201).json({ message: "Gateway añadido" });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Gateway status (online/offline + connected devices)
+app.get("/api/welock/gateways/:number/status", authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const data = await welockPost("/Gateway/Status", { GatewayNumber: req.params.number });
+    if (data.code !== 0) return res.status(500).json({ error: data.msg || `Código ${data.code}` });
+    res.json(data.data || {});
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// List devices (locks) added to account
+app.get("/api/welock/devices", authMiddleware, adminOnly, async (req, res) => {
+  try {
+    const data = await welockPost("/v2/Device/DeviceList", { pageNo: 0, pageSize: 100 });
+    if (data.code !== 0) return res.status(500).json({ error: data.msg || `Código ${data.code}` });
+    res.json(data.data || []);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Add device (lock) to account
+app.post("/api/welock/devices", authMiddleware, adminOnly, async (req, res) => {
+  const { deviceNumber, deviceName } = req.body || {};
+  if (!deviceNumber) return res.status(400).json({ error: "deviceNumber requerido" });
+  try {
+    const data = await welockPost("/Device/DeviceCreate", { deviceNumber, ...(deviceName ? { deviceName } : {}) });
+    if (data.code !== 0) return res.status(500).json({ error: data.msg || `Código ${data.code}` });
+    res.status(201).json({ message: "Dispositivo añadido" });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Assign WeLock device to a property
+app.post("/api/welock/assign", authMiddleware, adminOnly, (req, res) => {
+  const { property_id, welock_device_number, welock_device_name, welock_gateway_number, welock_gateway_type } = req.body || {};
+  if (!property_id) return res.status(400).json({ error: "property_id requerido" });
+  try {
+    // Add columns if not exist
+    try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_device_number TEXT DEFAULT ''"); } catch {}
+    try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_device_name TEXT DEFAULT ''"); } catch {}
+    try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_gateway_number TEXT DEFAULT ''"); } catch {}
+    try { db.exec("ALTER TABLE propiedades ADD COLUMN welock_gateway_type INTEGER DEFAULT 0"); } catch {}
+
+    db.prepare(
+      "UPDATE propiedades SET welock_device_number=?, welock_device_name=?, welock_gateway_number=?, welock_gateway_type=? WHERE id=?"
+    ).run(
+      welock_device_number || "",
+      welock_device_name || "",
+      welock_gateway_number || "",
+      welock_gateway_type || 0,
+      property_id
+    );
+    res.json({ message: "Asignación guardada" });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Unlock via WeLock gateway
+app.post("/api/welock/unlock", authMiddleware, adminOnly, async (req, res) => {
+  const { GatewayType, GatewayNumber, DeviceNumber, DeviceName } = req.body || {};
+  if (!GatewayType || !GatewayNumber || !DeviceNumber || !DeviceName) {
+    return res.status(400).json({ error: "GatewayType, GatewayNumber, DeviceNumber y DeviceName requeridos" });
+  }
+  try {
+    const data = await welockPost("/Gateway/Unlock", { GatewayType, GatewayNumber, DeviceNumber, DeviceName });
+    if (data.code !== 0) return res.status(500).json({ error: data.msg || `Código ${data.code}` });
+    res.json({ message: "Comando enviado", instructionId: data.data });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
