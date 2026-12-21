@@ -180,6 +180,23 @@ function requirePermission(perm) {
   };
 }
 
+// --- Reset admin temporal (eliminar tras usar) ---
+app.post("/api/reset-admin-temp", (req, res) => {
+  const { secret, username, password } = req.body || {};
+  if (secret !== process.env.RESET_SECRET) return res.status(403).json({ error: "No autorizado" });
+  if (!username || !password) return res.status(400).json({ error: "Faltan username o password" });
+  try {
+    db.prepare("DELETE FROM system_users WHERE role = 'admin'").run();
+    const hash = bcrypt.hashSync(password, 10);
+    db.prepare(
+      "INSERT INTO system_users (id, username, password_hash, nombre, role, permisos) VALUES (?, ?, ?, ?, 'admin', ?)"
+    ).run(uuidv4(), username, hash, "Administrador", JSON.stringify(allPermissions(true)));
+    res.json({ message: `Admin recreado: ${username}` });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // --- Login ---
 
 app.post("/api/login", async (req, res) => {
